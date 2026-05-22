@@ -17,7 +17,12 @@ _OLLAMA_LLM_MODEL = "qwen2.5vl:7b"
 # qwen2.5vl defaults to 128K context in Ollama, requiring ~7 GB KV cache alone
 # on a 7B model (128K × 28L × 2KV × head_dim × bf16 ≈ 7 GB), which exceeds the
 # 11 GB card when added to model weights. 8192 tokens is ample for per-page work.
-_OLLAMA_NUM_CTX = 6192
+_OLLAMA_NUM_CTX = 4096
+
+# qwen2.5vl in Ollama can crash in ggml vision kernels on some page images
+# (GGML_ASSERT ... signal during cgo execution). Default to text-only LLM calls
+# for stability; set to "1" to re-enable images.
+_OLLAMA_SEND_IMAGES = False
 
 # LLM processors to skip — tables/forms/images are expensive and low-value for
 # math-heavy documents; equation and mathblock processors are kept.
@@ -90,36 +95,87 @@ def _patch_ollama_num_ctx() -> None:
         return
 
     import json
+    import re
+    import threading
     import requests as _rq
+
+    def _extract_json_object(raw: str) -> dict:
+        raw = (raw or "").strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            pass
+        m = re.search(r"\{[\s\S]*\}", raw)
+        if not m:
+            return {}
+        try:
+            parsed = json.loads(m.group(0))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
 
     def _bounded_call(self, prompt, image, block, response_schema,
                       max_retries=None, timeout=None):
         url = f"{self.ollama_base_url}/api/generate"
-        schema = response_schema.model_json_schema()
         payload = {
             "model": self.ollama_model,
             "prompt": prompt,
             "stream": False,
-            "format": {
-                "type": "object",
-                "properties": schema["properties"],
-                "required": schema["required"],
-            },
-            "images": self.format_image_for_llm(image),
             "options": {"num_ctx": _OLLAMA_NUM_CTX},
         }
+
+        if _OLLAMA_SEND_IMAGES:
+            images = self.format_image_for_llm(image)
+            if images:
+                payload["images"] = images
+
+        # Marker defaults to 30s in some builds; page-level correction often exceeds that.
+        req_timeout = max(120, timeout or getattr(self, "timeout", 120) or 120)
+
+        def _post(json_payload):
+            return _rq.post(
+                url,
+                json=json_payload,
+                headers={"Content-Type": "application/json"},
+                timeout=req_timeout,
+            )
+
+        # Ollama/ggml vision models can crash under concurrent generate requests.
+        if not hasattr(OllamaService, "_call_lock"):
+            OllamaService._call_lock = threading.Lock()
+
         try:
-            resp = _rq.post(url, json=payload,
-                            headers={"Content-Type": "application/json"})
-            resp.raise_for_status()
-            data = resp.json()
-            total = data["prompt_eval_count"] + data["eval_count"]
+            with OllamaService._call_lock:
+                # Primary path: no schema "format" to avoid Ollama JSON-schema incompatibilities.
+                resp = _post(payload)
+                # Some qwen2.5vl + Ollama builds crash on image tensors for certain pages.
+                if resp.status_code >= 500 and "images" in payload:
+                    body = (resp.text or "")[:1000]
+                    if "GGML_ASSERT" in body or "signal arrived during cgo execution" in body:
+                        retry_payload = dict(payload)
+                        retry_payload.pop("images", None)
+                        resp = _post(retry_payload)
+
+                resp.raise_for_status()
+                data = resp.json()
+            total = data.get("prompt_eval_count", 0) + data.get("eval_count", 0)
             if block:
                 block.update_metadata(llm_request_count=1, llm_tokens_used=total)
-            return json.loads(data["response"])
+            return _extract_json_object(data.get("response", ""))
         except Exception as e:
             from marker.logger import get_logger
-            get_logger().warning(f"Ollama inference failed: {e}")
+            extra = ""
+            if "resp" in locals():
+                try:
+                    snippet = resp.text[:400].strip().replace("\n", " ")
+                    if snippet:
+                        extra = f" | body={snippet}"
+                except Exception:
+                    pass
+            get_logger().warning(f"Ollama inference failed: {e}{extra}")
         return {}
 
     OllamaService.__call__ = _bounded_call
@@ -256,7 +312,7 @@ def _get_marker_converter(use_llm: bool = False):
     # Default of 256 pre-allocates a 3.56 GB KV cache; 32 keeps peak VRAM ~7 GB
     # on an 11 GB card (RTX 2080 Ti) instead of crashing the GPU driver at ~10.5 GB.
     from surya.settings import settings as _surya_settings
-    _surya_settings.RECOGNITION_BATCH_SIZE = 256
+    _surya_settings.RECOGNITION_BATCH_SIZE = 32
     # batch=36 at 1200x1200 needs 3.09 GB for a single 512-ch feature map — OOM.
     # batch=24 needs 2.06 GB — still OOM (8.06 GB allocated + 2.06 GB > 10.55 GB).
     # batch=16 needs ~1.37 GB, leaving ~2.3 GB headroom — safe on RTX 2080 Ti.
